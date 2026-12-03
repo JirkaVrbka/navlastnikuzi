@@ -17,9 +17,23 @@ let redis: Redis | null | undefined;
 export function getRedis(): Redis | null {
   if (redis !== undefined) return redis;
 
+  // Read + validate the env vars ourselves instead of Redis.fromEnv(): fromEnv()
+  // only throws when a var is entirely ABSENT, so a present-but-empty or
+  // scheme-less URL (a common misconfig) slips through and builds a client that
+  // later throws "Invalid URL: '/pipeline'" at request time. We require a
+  // non-empty token and an absolute http(s) URL; anything else → null (feature
+  // stays disabled: MCP always on, rate limiting fails open). Works fine with
+  // no Redis configured at all.
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+  if (!url || !token || !/^https?:\/\//.test(url)) {
+    redis = null;
+    return redis;
+  }
+
   try {
-    // Throws when UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN aren't set.
-    redis = Redis.fromEnv();
+    redis = new Redis({ url, token });
   } catch {
     redis = null;
   }
