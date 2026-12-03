@@ -44,21 +44,31 @@ export default async function globalSetup() {
   execSync("npm run db:migrate", { env, stdio: "ignore" });
   execSync("npm run seed:admin", { env, stdio: "ignore" });
 
-  // 3. Seed a known, non-revoked MCP token (idempotent) so the MCP e2e test can
-  //    send `Authorization: Bearer test-mcp-token`. Only its hash is stored.
-  const tokenSql = postgres(TEST_DATABASE_URL, {
+  // 3. Seed MCP test data on one connection (both steps idempotent):
+  //    (a) a known, non-revoked token so the MCP e2e test can send
+  //        `Authorization: Bearer test-mcp-token` (only its hash is stored); and
+  //    (b) the kill-switch row. MCP is OFF by default (a missing mcp_settings
+  //        row reads as disabled), so without (b) every /api/mcp request would
+  //        404 before the bearer check. Upsert the single pinned row (id = 1) to
+  //        enabled = true. See lib/mcp/kill-switch.ts.
+  const seedSql = postgres(TEST_DATABASE_URL, {
     prepare: false,
     connect_timeout: 3,
   });
   try {
-    await tokenSql`
+    await seedSql`
       insert into mcp_tokens (label, token_hash)
       select ${"e2e test token"}, ${E2E_MCP_TOKEN_HASH}
       where not exists (
         select 1 from mcp_tokens where token_hash = ${E2E_MCP_TOKEN_HASH}
       )
     `;
+    await seedSql`
+      insert into mcp_settings (id, enabled)
+      values (1, true)
+      on conflict (id) do update set enabled = true, updated_at = now()
+    `;
   } finally {
-    await tokenSql.end({ timeout: 1 });
+    await seedSql.end({ timeout: 1 });
   }
 }

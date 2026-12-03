@@ -1,6 +1,15 @@
-import { describe, it, expect, afterAll } from "vitest";
+import { describe, it, expect, afterAll, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+
+// The route now gates every request on the MCP kill-switch (default OFF) before
+// the bearer check. This suite exercises the auth gate + JSON-RPC bridge, not
+// the kill-switch (that's covered in kill-switch.test.ts), so force MCP ON here
+// — otherwise every request would 404 before reaching the code under test.
+vi.mock("@/lib/mcp/kill-switch", () => ({
+  isMcpEnabled: () => Promise.resolve(true),
+}));
+
 import { POST } from "@/app/api/mcp/route";
 import { db, closeDb } from "@/lib/db";
 import { days } from "@/lib/db/schema";

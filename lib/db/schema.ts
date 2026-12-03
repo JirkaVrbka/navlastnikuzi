@@ -321,6 +321,31 @@ export const mcpTokens = pgTable("mcp_tokens", {
   revokedAt: timestamp("revoked_at", { withTimezone: true }),
 });
 
+// ── MCP kill-switch setting (exactly ONE logical row) ──────────────────────
+// Durable on/off flag for the remote MCP endpoint (/api/mcp). Lives in Postgres
+// (always available) instead of Redis, and is read through a short-lived
+// per-instance in-memory cache in lib/mcp/kill-switch.ts so we don't hit the DB
+// on every request.
+//
+// Singleton convention: this table holds EXACTLY ONE row. Its `id` is always
+// MCP_SETTINGS_ID (= 1); a `CHECK (id = 1)` added in the migration rejects any
+// other value, so there can never be a second row. Every write upserts that one
+// row (insert … on conflict (id) do update). If the row is missing entirely
+// (e.g. right after deploy, before an admin ever toggled it), the kill switch
+// treats MCP as OFF — secure by default.
+export const mcpSettings = pgTable("mcp_settings", {
+  // Always MCP_SETTINGS_ID. Pinned by the CHECK in the migration to guarantee a
+  // single row — do not insert any other id.
+  id: integer("id").primaryKey(),
+  enabled: boolean("enabled").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+// The fixed primary-key value of the one mcp_settings row (see above).
+export const MCP_SETTINGS_ID = 1;
+
 // ── Stůl (table seating) ────────────────────────────────────────────────────
 // One permanent rectangular seating map (no history). Exactly 20 rows, seeded in
 // the migration: seat_number 1..20 (generated clockwise from the top-left; never
@@ -473,6 +498,7 @@ export type Prop = typeof props.$inferSelect;
 export type Voting = typeof votings.$inferSelect;
 export type VotingCandidate = typeof votingCandidates.$inferSelect;
 export type McpToken = typeof mcpTokens.$inferSelect;
+export type McpSettings = typeof mcpSettings.$inferSelect;
 export type Room = typeof rooms.$inferSelect;
 export type Konklave = typeof konklaves.$inferSelect;
 export type KonklavePlacement = typeof konklavePlacements.$inferSelect;

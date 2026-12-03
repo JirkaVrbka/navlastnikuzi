@@ -1,7 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { checkRateLimit } from "@/lib/rate-limit";
-import { isMcpEnabled } from "@/lib/mcp/kill-switch";
 
 // Paths reachable without being logged in.
 const PUBLIC_PATHS = ["/login"];
@@ -70,18 +69,10 @@ export async function updateSession(request: NextRequest) {
   const isMcp = pathname.startsWith("/api/mcp");
   const isLogin = pathname === "/login";
 
-  // Kill-switch gate — admin can turn MCP off from /mcp-tokeny with no
-  // redeploy (lib/mcp/kill-switch.ts). Runs FIRST, before the rate limiter
-  // and before anything else: when off, a request to /api/mcp must look
-  // like the route doesn't exist — bare 404, no auth, no DB, no MCP logic.
-  // Fails CLOSED (the opposite of the rate limiter below), so it never
-  // throws into this path.
-  if (isMcp) {
-    const enabled = await isMcpEnabled();
-    if (!enabled) {
-      return new NextResponse(null, { status: 404 });
-    }
-  }
+  // NOTE: the MCP kill-switch is NOT enforced here anymore. Edge middleware
+  // can't read Postgres (where the flag now lives), so the gate moved into the
+  // Node MCP route (app/api/mcp/route.ts), which 404s when MCP is off. See
+  // lib/mcp/kill-switch.ts.
 
   // Rate-limit gate — runs before anything else (bearer check, DB, Supabase
   // auth) so a flood is rejected at the edge for near-zero cost. Separate

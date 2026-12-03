@@ -1,64 +1,105 @@
 // Admin kill-switch for the MCP endpoint (/api/mcp). Lets an admin turn MCP
-// off instantly (e.g. to stop abuse or during maintenance) with no redeploy:
-// flip a flag in Upstash Redis (the same store rate limiting already uses —
-// see lib/upstash-redis.ts) and middleware (edge runtime, see
-// lib/supabase/middleware.ts) reads it on every /api/mcp request, BEFORE the
-// Node route/DB are touched, returning a bare 404 when disabled.
+// off instantly (e.g. to stop abuse or during maintenance) with NO redeploy.
 //
-// Reuses the shared Upstash Redis client (lib/upstash-redis.ts) instead of
-// building a second client or re-reading env vars.
+// Where the flag lives: a single row in the Postgres table `mcp_settings`
+// (see lib/db/schema.ts). Postgres is always available, so — unlike the old
+// Redis-backed version — the toggle works even when no Upstash store is
+// configured. Enforcement happens inside the Node MCP route
+// (app/api/mcp/route.ts), which returns a bare 404 when MCP is off.
 //
-// Sentinel: the key below stores "0" to mean OFF. Any other value, or the
-// key being absent (never toggled), means ON — that's what makes "enabled"
-// the default, per the truth table:
+// Why a cache: the route reads this flag on EVERY request, but the value
+// changes very rarely. So instead of a DB round-trip per request we keep a
+// tiny per-instance in-memory cache and only re-read the DB once its short TTL
+// (CACHE_TTL_MS) has passed. The trade-off: after an admin toggles on ONE
+// serverless instance, OTHER instances keep their cached value until their own
+// TTL expires — so a change propagates everywhere within ~CACHE_TTL_MS. That
+// delay is accepted (see the assignment). The instance that handled the toggle
+// updates its own cache immediately (see setMcpEnabled), so its next read is
+// correct right away.
 //
-//   Upstash state                           | isMcpEnabled() | why
-//   ---------------------------------------- | -------------- | ---------------------------------
-//   env vars not configured (e.g. local dev) | true           | feature inactive, MCP always on
-//   configured, key absent (never toggled)   | true           | default: on
-//   configured, key value "0"                | false          | admin turned it off
-//   configured, key value anything else      | true           | on
-//   configured, read throws (real outage)    | false          | FAIL CLOSED (see below)
+// Truth table for isMcpEnabled():
 //
-// Fail-mode is the OPPOSITE of the rate limiter's (which fails open): a read
-// error against a *configured* Upstash store means we can't confirm MCP is
-// meant to be on, so we treat it as off (404) rather than risk letting
-// requests through during an outage. This function must never throw into
-// the request path — every failure is caught here and turned into `false`.
+//   mcp_settings state                       | isMcpEnabled() | why
+//   ---------------------------------------- | -------------- | ---------------------------
+//   no row (never toggled, fresh deploy)     | false          | default OFF (secure default)
+//   row with enabled = true                  | true           | admin turned it on
+//   row with enabled = false                 | false          | admin turned it off
+//   DB read throws, no fresh cache           | false          | FAIL CLOSED (see below)
+//
+// Fail-mode is the OPPOSITE of the rate limiter's (which fails open): if we
+// can't read the DB and have no fresh cached value, we can't confirm MCP is
+// meant to be on, so we treat it as off (404) rather than risk leaving the
+// endpoint open during a DB outage. This function must NEVER throw into the
+// request path — every failure is caught here and turned into `false`.
 
-import { getRedis } from "@/lib/upstash-redis";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { mcpSettings, MCP_SETTINGS_ID } from "@/lib/db/schema";
 
-export const MCP_ENABLED_KEY = "mcp:enabled";
+// How long a cached value is trusted before we re-read the DB. One tunable
+// constant; bump it to hit the DB less often (at the cost of slower cross-
+// instance propagation), lower it for faster propagation.
+export const CACHE_TTL_MS = 10_000;
 
-const OFF = "0";
-const ON = "1";
+// Per-instance (module-level) cache of the last value we read, with the
+// timestamp we read it. `null` means "nothing cached yet". This lives for the
+// lifetime of the server instance — it is NOT shared across instances.
+type CacheEntry = { value: boolean; fetchedAt: number };
+let cache: CacheEntry | null = null;
 
+// Reads whether MCP is currently enabled. Serves the cached value while it is
+// still fresh (within CACHE_TTL_MS); otherwise reads the single mcp_settings
+// row from Postgres and refreshes the cache. Never throws — see the header.
 export async function isMcpEnabled(): Promise<boolean> {
-  const redis = getRedis();
-  // Not configured (no Upstash env vars) — the feature is inactive, so MCP
-  // behaves exactly like before this feature existed: always on.
-  if (!redis) return true;
+  const now = Date.now();
 
+  // Fast path: a fresh cached value, no DB round-trip.
+  if (cache && now - cache.fetchedAt < CACHE_TTL_MS) {
+    return cache.value;
+  }
+
+  // Slow path: cache missing or expired — read the one row from Postgres.
   try {
-    const value = await redis.get<string>(MCP_ENABLED_KEY);
-    return value !== OFF;
+    const rows = await db
+      .select({ enabled: mcpSettings.enabled })
+      .from(mcpSettings)
+      .where(eq(mcpSettings.id, MCP_SETTINGS_ID))
+      .limit(1);
+
+    // No row at all ⇒ never toggled ⇒ OFF (secure default).
+    const value = rows[0]?.enabled ?? false;
+    cache = { value, fetchedAt: now };
+    return value;
   } catch (error) {
+    // DB unreachable AND no fresh cache (we only reach here when the cache was
+    // missing or expired) ⇒ fail CLOSED: report disabled so the route 404s.
     console.warn(
-      "[kill-switch] Upstash read failed for mcp:enabled, failing CLOSED (MCP disabled):",
+      "[kill-switch] Postgres read failed for mcp_settings, failing CLOSED (MCP disabled):",
       error,
     );
     return false;
   }
 }
 
-// Writes the sentinel. Only called from the admin-gated server action on
+// Turns MCP on or off. Only called from the admin-gated server action on
 // /mcp-tokeny (app/mcp-tokeny/actions.ts) — never from the request path.
+//
+// Upserts the single mcp_settings row (insert, or update if it already exists)
+// AND immediately refreshes THIS instance's cache, so the next isMcpEnabled()
+// on this instance reflects the change right away without waiting for the TTL.
 export async function setMcpEnabled(enabled: boolean): Promise<void> {
-  const redis = getRedis();
-  // Not configured — there's no store to persist to. isMcpEnabled() will
-  // keep returning true regardless, so this is a harmless no-op rather than
-  // an error.
-  if (!redis) return;
+  const now = new Date();
 
-  await redis.set(MCP_ENABLED_KEY, enabled ? ON : OFF);
+  await db
+    .insert(mcpSettings)
+    // updatedAt is omitted on insert — the column defaults to now(). On the
+    // update branch defaults don't apply, so we set it explicitly there.
+    .values({ id: MCP_SETTINGS_ID, enabled })
+    .onConflictDoUpdate({
+      target: mcpSettings.id,
+      set: { enabled, updatedAt: now },
+    });
+
+  // Reflect the new value locally at once (don't wait for the TTL to expire).
+  cache = { value: enabled, fetchedAt: Date.now() };
 }

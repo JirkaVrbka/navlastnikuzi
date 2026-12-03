@@ -14,6 +14,7 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { buildMcpServer } from "@/lib/mcp/server";
 import { checkBearer } from "@/lib/mcp/auth";
+import { isMcpEnabled } from "@/lib/mcp/kill-switch";
 
 // The postgres driver (bearer lookup + tools) requires the Node runtime.
 export const runtime = "nodejs";
@@ -36,6 +37,15 @@ function unauthorized(status: number, message: string): Response {
 }
 
 async function handle(request: Request): Promise<Response> {
+  // Kill-switch gate — admin can turn MCP off from /mcp-tokeny with no redeploy
+  // (lib/mcp/kill-switch.ts, backed by Postgres). Runs FIRST, before the bearer
+  // check and before any DB/MCP work: when off, the endpoint must look like it
+  // doesn't exist — a bare 404, nothing else. isMcpEnabled() never throws and
+  // fails CLOSED (404) if it can't confirm MCP is on. Covers GET/POST/DELETE.
+  if (!(await isMcpEnabled())) {
+    return new Response(null, { status: 404 });
+  }
+
   const auth = await checkBearer(request);
   if (!auth.ok) return unauthorized(auth.status, auth.message);
 
